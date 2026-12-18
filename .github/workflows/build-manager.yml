@@ -1,43 +1,51 @@
 name: Build Manager
 
 on:
-  push:
-    branches: [ "main", "dev", "ci", "master" ]
-    paths:
-      - '.github/workflows/build-manager.yml'
-      - '.github/workflows/build-lkm.yml'
-      - '.github/workflows/ddk-lkm.yml'
-      - '.github/workflows/ksud.yml'
-      - '.github/workflows/ksud-extra.yml'
-      - '.github/workflows/ksuinit.yml'
-      - '.github/scripts/setup-rust-build.sh'
-      - '.github/riscv64-cargo.toml'
-      - 'repack_apk.py'
-      - 'manager/**'
-      - 'kernel/**'
-      - 'userspace/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-  pull_request:
-    branches: [ "main", "dev" ]
-    paths:
-      - '.github/workflows/build-manager.yml'
-      - '.github/workflows/build-lkm.yml'
-      - '.github/workflows/ddk-lkm.yml'
-      - '.github/workflows/ksud.yml'
-      - '.github/workflows/ksud-extra.yml'
-      - '.github/workflows/ksuinit.yml'
-      - '.github/scripts/setup-rust-build.sh'
-      - '.github/riscv64-cargo.toml'
-      - 'repack_apk.py'
-      - 'manager/**'
-      - 'kernel/**'
-      - 'userspace/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-  workflow_call:
   workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Manager package name"
+        required: true
+        type: string
+      manager_name:
+        description: "App display name"
+        required: true
+        type: string
+      icon_path:
+        description: "Icon image path inside the repository"
+        required: true
+        type: string
+      expected_size:
+        description: "Expected signature size"
+        required: true
+        type: string
+      expected_hash:
+        description: "Expected signature SHA-256 hash"
+        required: true
+        type: string
 
+  workflow_call:
+    inputs:
+      package_name:
+        required: false
+        type: string
+        default: ""
+      manager_name:
+        required: false
+        type: string
+        default: ""
+      icon_path:
+        required: false
+        type: string
+        default: ""
+      expected_size:
+        required: false
+        type: string
+        default: ""
+      expected_hash:
+        required: false
+        type: string
+        default: ""
 jobs:
   generate-key:
     runs-on: ubuntu-latest
@@ -94,12 +102,13 @@ jobs:
           echo "Certificate size: $SIZE_HEX ($SIZE_DEC bytes)"
           echo "Certificate hash: $HASH"
 
-  build-lkm:
+    build-lkm:
     needs: generate-key
     uses: ./.github/workflows/build-lkm.yml
     with:
-      expected_size: ${{ needs.generate-key.outputs.expected_size || '' }}
-      expected_hash: ${{ needs.generate-key.outputs.expected_hash || '' }}
+      package_name: ${{ inputs.package_name }}
+      expected_size: ${{ inputs.expected_size || needs.generate-key.outputs.expected_size || '' }}
+      expected_hash: ${{ inputs.expected_hash || needs.generate-key.outputs.expected_hash || '' }}
     secrets: inherit
 
   build-ksuinit:
@@ -146,6 +155,11 @@ jobs:
     needs: [generate-key]
     if: always() && needs.generate-key.result == 'success'
     runs-on: ubuntu-latest
+    env:
+      PACKAGE_NAME: ${{ inputs.package_name }}
+      MANAGER_NAME: ${{ inputs.manager_name }}
+      ICON_PATH: ${{ inputs.icon_path }}
+
     defaults:
       run:
         working-directory: ./manager
@@ -184,7 +198,7 @@ jobs:
             echo KEYSTORE_FILE='pr-key.jks'
           } >> gradle.properties
 
-      - name: Setup Java
+            - name: Setup Java
         uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -196,11 +210,15 @@ jobs:
       - name: Build with Gradle
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            ./gradlew assembleRelease -PIS_PR_BUILD=true
+            ./gradlew assembleRelease \
+              -PIS_PR_BUILD=true \
+              -PKSU_PACKAGE_NAME="$PACKAGE_NAME" \
+              -PKSU_NAME="$MANAGER_NAME"
           else
-            ./gradlew assembleRelease
+            ./gradlew assembleRelease \
+              -PKSU_PACKAGE_NAME="$PACKAGE_NAME" \
+              -PKSU_NAME="$MANAGER_NAME"
           fi
-
       - name: Upload build artifact
         if: ${{ github.event_name == 'pull_request' || (github.event_name != 'pull_request') || github.ref_type == 'tag' }}
         uses: actions/upload-artifact@v7
