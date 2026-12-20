@@ -148,65 +148,109 @@ jobs:
           ICON_PATH: ${{ inputs.icon_path }}
         run: |
           set -e
-
           SOURCE="$GITHUB_WORKSPACE/$ICON_PATH"
-
+          RES="$GITHUB_WORKSPACE/manager/app/src/main/res"
           if [ ! -f "$SOURCE" ]; then
             echo "Icon file not found: $ICON_PATH"
             exit 1
           fi
+          if [ "$(file --brief --mime-type "$SOURCE")" != "image/png" ]; then
+            echo "The icon must be a PNG file."
+            exit 1
+          fi
+          if ! command -v convert >/dev/null 2>&1 || ! command -v identify >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y imagemagick
+          fi
+          mkdir -p "$RES/drawable-nodpi" "$RES/mipmap-anydpi"
 
-          case "${SOURCE##*.}" in
-            png|PNG|webp|WEBP) ;;
-            *)
-              echo "Only PNG and WebP icons are supported."
-              exit 1
-              ;;
-          esac
+          IS_OPAQUE=$(identify -format '%[opaque]' "$SOURCE" 2>/dev/null || echo "True")
 
-          python3 -m pip install --quiet pillow
+          # Foreground: 384x384 centered in 432x432 (6% inset) — full-bleed, mask-safe.
+          if [ "$IS_OPAQUE" = "True" ]; then
+            convert "$SOURCE" \
+              -auto-orient \
+              -resize '384x384^' \
+              -gravity center \
+              -extent 432x432 \
+              "$RES/drawable-nodpi/custom_launcher_foreground.png"
+          else
+            convert "$SOURCE" \
+              -auto-orient \
+              -resize '384x384' \
+              -gravity center \
+              -background white \
+              -extent 432x432 \
+              "$RES/drawable-nodpi/custom_launcher_foreground.png"
+          fi
 
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          from PIL import Image
+          # Background: dominant color (1x1 average of the whole image).
+          BG_HEX=$(convert "$SOURCE" -auto-orient -resize '1x1!' -format '%[hex:p{0,0}]' info: 2>/dev/null || echo "FFFFFF")
+          if [ -z "$BG_HEX" ]; then
+            BG_HEX="FFFFFF"
+          fi
+          convert -size 432x432 "xc:#$BG_HEX" \
+            "$RES/drawable-nodpi/custom_launcher_background.png"
 
-          root = Path(os.environ["GITHUB_WORKSPACE"])
-          source = (root / os.environ["ICON_PATH"]).resolve()
-          source.relative_to(root.resolve())
+          # Monochrome: black-and-white silhouette for Material You themed icons.
+          convert "$SOURCE" \
+            -auto-orient \
+            -resize '384x384' \
+            -gravity center \
+            -background none \
+            -extent 432x432 \
+            -colorspace Gray \
+            -negate \
+            -level 0%,50% \
+            -negate \
+            -alpha extract \
+            "$RES/drawable-nodpi/custom_launcher_monochrome.png"
 
-          output_dir = root / "manager/app/src/main/res/drawable-nodpi"
-          output_dir.mkdir(parents=True, exist_ok=True)
-          output = output_dir / "ic_launcher_custom.png"
+          # Adaptive icon XML — full spec with monochrome.
+          cat > "$RES/mipmap-anydpi/ic_launcher_kowsu.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/custom_launcher_background" />
+              <foreground android:drawable="@drawable/custom_launcher_foreground" />
+              <monochrome android:drawable="@drawable/custom_launcher_monochrome" />
+          </adaptive-icon>
+          XML
 
-          image = Image.open(source).convert("RGBA")
-          bbox = image.getchannel("A").getbbox()
+          # Legacy icons: generated from the original source, not the padded foreground.
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            DIR="$RES/mipmap-$density"
+            [ -d "$DIR" ] || continue
+            case "$density" in
+              mdpi) SIZE=48 ;;
+              hdpi) SIZE=72 ;;
+              xhdpi) SIZE=96 ;;
+              xxhdpi) SIZE=144 ;;
+              xxxhdpi) SIZE=192 ;;
+            esac
+            convert "$SOURCE" \
+              -auto-orient \
+              -resize "${SIZE}x${SIZE}" \
+              -gravity center \
+              -background none \
+              -extent "${SIZE}x${SIZE}" \
+              "$DIR/ic_launcher.png"
+          done
 
-          if not bbox:
-              raise SystemExit("Icon is completely transparent.")
+          echo "Custom manager icon generated (opaque=$IS_OPAQUE, bg=#$BG_HEX, monochrome=yes)."
 
-          image = image.crop(bbox)
-          image.thumbnail((264, 264), Image.Resampling.LANCZOS)
-
-          canvas = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
-          x = (432 - image.width) // 2
-          y = (432 - image.height) // 2
-          canvas.alpha_composite(image, (x, y))
-          canvas.save(output)
-
-          xml_path = root / "manager/app/src/main/res/mipmap-anydpi/ic_launcher_kowsu.xml"
-          xml = xml_path.read_text()
-          old = "@drawable/ic_launcher_kowsu"
-
-          if xml.count(old) < 2:
-              raise SystemExit("Unexpected launcher XML structure.")
-
-          xml_path.write_text(
-              xml.replace(old, "@drawable/ic_launcher_custom")
-          )
-
-          print("Custom launcher icon prepared.")
-          PY
+      - name: Write signing properties
+        env:
+          GEN_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
+          GEN_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
+          GEN_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
+        run: |
+          echo "$GEN_KEYSTORE" | base64 -d > key.jks
+          {
+            echo "KEYSTORE_PASSWORD=$GEN_KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=manager"
+            echo "KEY_PASSWORD=$GEN_KEY_PASSWORD"
+            echo "KEYSTORE_FILE=key.jks"
+          } >> gradle.properties
 
       - name: Setup Java
         uses: actions/setup-java@v6
