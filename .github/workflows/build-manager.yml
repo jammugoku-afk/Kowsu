@@ -15,6 +15,10 @@ on:
         description: "Icon image path inside the repository"
         required: true
         type: string
+      bg_color:
+        description: "Background color hex (e.g. #1A73E8). Optional — auto-sampled if blank."
+        required: false
+        type: string
       expected_size:
         description: "Optional — override auto-generated signature size"
         required: false
@@ -35,6 +39,10 @@ on:
         type: string
         default: ""
       icon_path:
+        required: false
+        type: string
+        default: ""
+      bg_color:
         required: false
         type: string
         default: ""
@@ -146,6 +154,7 @@ jobs:
         if: ${{ inputs.icon_path != '' }}
         env:
           ICON_PATH: ${{ inputs.icon_path }}
+          BG_COLOR: ${{ inputs.bg_color }}
         run: |
           set -e
           SOURCE="$GITHUB_WORKSPACE/$ICON_PATH"
@@ -164,41 +173,34 @@ jobs:
           fi
           mkdir -p "$RES/drawable-nodpi" "$RES/mipmap-anydpi"
 
-          IS_OPAQUE=$(identify -format '%[opaque]' "$SOURCE" 2>/dev/null || echo "True")
+          # Auto-pad: trim transparent edges, then resize the *logo* to 320x320,
+          # center it on a 432x432 transparent canvas. Works for any icon — with or
+          # without existing transparent padding, with or without an opaque background.
+          convert "$SOURCE" \
+            -auto-orient \
+            -trim +repage \
+            -resize '320x320' \
+            -gravity center \
+            -background none \
+            -extent 432x432 \
+            "$RES/drawable-nodpi/custom_launcher_foreground.png"
 
-          # Foreground: 384x384 centered in 432x432 (6% inset) — full-bleed, mask-safe.
-          if [ "$IS_OPAQUE" = "True" ]; then
-            convert "$SOURCE" \
-              -auto-orient \
-              -resize '384x384^' \
-              -gravity center \
-              -extent 432x432 \
-              "$RES/drawable-nodpi/custom_launcher_foreground.png"
+          # Background: use provided color if set, else sample the dominant color
+          # from the *original* source (before trim — so it reads the real background).
+          if [ -n "$BG_COLOR" ]; then
+            BG_HEX="$BG_COLOR"
+            BG_HEX="${BG_HEX#\#}"
           else
-            convert "$SOURCE" \
-              -auto-orient \
-              -resize '384x384' \
-              -gravity center \
-              -background white \
-              -extent 432x432 \
-              "$RES/drawable-nodpi/custom_launcher_foreground.png"
+            BG_HEX=$(convert "$SOURCE" -auto-orient -resize '1x1!' -format '%[hex:p{0,0}]' info: 2>/dev/null || echo "FFFFFF")
           fi
-
-          # Background: dominant color (1x1 average of the whole image).
-          BG_HEX=$(convert "$SOURCE" -auto-orient -resize '1x1!' -format '%[hex:p{0,0}]' info: 2>/dev/null || echo "FFFFFF")
           if [ -z "$BG_HEX" ]; then
             BG_HEX="FFFFFF"
           fi
           convert -size 432x432 "xc:#$BG_HEX" \
             "$RES/drawable-nodpi/custom_launcher_background.png"
 
-          # Monochrome: black-and-white silhouette for Material You themed icons.
-          convert "$SOURCE" \
-            -auto-orient \
-            -resize '384x384' \
-            -gravity center \
-            -background none \
-            -extent 432x432 \
+          # Monochrome: black-and-white silhouette from the same padded foreground.
+          convert "$RES/drawable-nodpi/custom_launcher_foreground.png" \
             -colorspace Gray \
             -negate \
             -level 0%,50% \
@@ -216,7 +218,7 @@ jobs:
           </adaptive-icon>
           XML
 
-          # Legacy icons: generated from the original source, not the padded foreground.
+          # Legacy icons: also auto-padded from the source — trim, resize, center, extend.
           for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
             DIR="$RES/mipmap-$density"
             [ -d "$DIR" ] || continue
@@ -229,6 +231,7 @@ jobs:
             esac
             convert "$SOURCE" \
               -auto-orient \
+              -trim +repage \
               -resize "${SIZE}x${SIZE}" \
               -gravity center \
               -background none \
@@ -236,7 +239,7 @@ jobs:
               "$DIR/ic_launcher.png"
           done
 
-          echo "Custom manager icon generated (opaque=$IS_OPAQUE, bg=#$BG_HEX, monochrome=yes)."
+          echo "Custom manager icon generated (bg=#$BG_HEX, auto-padded, monochrome=yes)."
 
       - name: Write signing properties
         env:
