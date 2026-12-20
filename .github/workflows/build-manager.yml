@@ -190,7 +190,7 @@ jobs:
               -border 1 \
               -fuzz 15% \
               -trim +repage \
-              -resize '280x280' \
+              -resize '250x250' \
               -gravity center \
               -background none \
               -extent 432x432 \
@@ -199,7 +199,7 @@ jobs:
             convert "$SOURCE" \
               -auto-orient \
               -trim +repage \
-              -resize '280x280' \
+              -resize '250x250' \
               -gravity center \
               -background none \
               -extent 432x432 \
