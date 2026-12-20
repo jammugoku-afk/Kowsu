@@ -466,7 +466,7 @@ private fun SupportLinks(
                     tint = colorScheme.onBackground,
                 )
             },
-            onClick = { onOpenUrl() },
+            onClick = {},
         )
         ArrowPreference(
             title = stringResource(R.string.home_learn_kernelsu),
