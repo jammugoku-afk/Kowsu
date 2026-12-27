@@ -150,6 +150,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("boolean", "IS_PR_BUILD", isPrBuild.toString())
+        buildConfigField("String", "KOWSU_AUTH_URL", "\"" + (project.findProperty("KOWSU_AUTH_URL")?.toString() ?: "") + "\"")
         resValue("string", "app_name", managerName)
 
         externalNativeBuild {
