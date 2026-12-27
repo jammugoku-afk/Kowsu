@@ -7,4 +7,4 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "kowsu-auth"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "74f02021-0f85-408f-85cd-b0aad9c89784"
