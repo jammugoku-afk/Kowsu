@@ -1,0 +1,10 @@
+name = "kowsu-auth"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# After: wrangler d1 create kowsu-auth
+# paste the database_id it prints below.
+[[d1_databases]]
+binding = "DB"
+database_name = "kowsu-auth"
+database_id = "74f02021-0f85-408f-85cd-b0aad9c89784"
