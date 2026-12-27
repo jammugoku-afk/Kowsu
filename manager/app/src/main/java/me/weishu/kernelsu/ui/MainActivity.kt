@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.ui.auth.AuthGate
 import me.weishu.kernelsu.ui.component.bottombar.BottomBar
 import me.weishu.kernelsu.ui.component.bottombar.MainPagerState
 import me.weishu.kernelsu.ui.component.bottombar.NavigationBadgeState
@@ -314,6 +315,7 @@ open class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    AuthGate {
                     when (uiMode) {
                         UiMode.Material -> androidx.compose.material3.Scaffold(
                             containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -337,6 +339,7 @@ open class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    }
                     }
                     SideEffect { contentReady = true }
                 }
