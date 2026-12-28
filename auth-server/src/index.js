@@ -81,7 +81,7 @@ async function adminCreateKeys(env, body) {
   const count = Math.min(Math.max(parseInt(body.count || "1", 10) || 1, 1), 100);
   const days = parseInt(body.days || "0", 10) || 0;
   const expiresAt = days > 0 ? Math.floor(Date.now() / 1000) + days * 86400 : null;
-  const custom = normalizeKey(body.custom_key || "");
+  const custom = normalizeKey(body.custom_key || body.label || "");
   if (custom) {
     if (custom.length < 4) return json({ ok: false, error: "custom_key_too_short" }, 400);
     const hash = await sha256Hex(custom);
@@ -146,8 +146,7 @@ button.secondary{background:#2a303c}button.danger{background:#b3261e}button.smal
 
 <div class="card">
   <b>Generate keys</b>
-  <label>Label (user name)</label><input id="label" placeholder="e.g. ravi">
-  <label>Custom key (optional, leave empty for random)</label><input id="customkey" placeholder="e.g. RAVI123" style="text-transform:uppercase">
+  <label>Label = Key (same)</label><input id="label" placeholder="e.g. RAVI123" style="text-transform:uppercase">
   <label>Count</label><input id="count" type="number" value="1" min="1" max="100">
   <label>Validity</label>
   <select id="days">
@@ -191,7 +190,7 @@ function copyKey(b){navigator.clipboard.writeText(b.dataset.key);msg('Copied.')}
 async function gen(){
   msg('Generating...');
   try{
-    const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value,custom_key:$('customkey').value.trim()});
+    const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value});
     $('newkeys').innerHTML=d.keys.map(k=>'<div class="key">'+k+'<div class="row"><button class="small secondary" data-key="'+k+'" onclick="copyKey(this)">Copy</button></div></div>').join('');
     msg('Generated '+d.keys.length+' key(s). Copy and save them now — they cannot be shown again.');
     load();
