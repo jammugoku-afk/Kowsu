@@ -175,11 +175,12 @@ async function api(path,body){
   if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
   return d;
 }
+function copyKey(b){navigator.clipboard.writeText(b.dataset.key);msg('Copied.')}
 async function gen(){
   msg('Generating...');
   try{
     const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value});
-    $('newkeys').innerHTML=d.keys.map(k=>'<div class="key">'+k+'<div class="row"><button class="small secondary" onclick="navigator.clipboard.writeText(\''+k+'\')">Copy</button></div></div>').join('');
+    $('newkeys').innerHTML=d.keys.map(k=>'<div class="key">'+k+'<div class="row"><button class="small secondary" data-key="'+k+'" onclick="copyKey(this)">Copy</button></div></div>').join('');
     msg('Generated '+d.keys.length+' key(s). Copy and save them now — they cannot be shown again.');
     load();
   }catch(e){msg('Error: '+e.message)}
