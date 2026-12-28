@@ -167,8 +167,8 @@ button.secondary{background:#2a303c}button.danger{background:#b3261e}button.smal
 const $=id=>document.getElementById(id);
 const msg=t=>$('msg').textContent=t;
 function token(){return $('token').value.trim()}
-function saveToken(){localStorage.setItem('admin_token',token());load()}
-function forgetToken(){localStorage.removeItem('admin_token');$('token').value='';msg('Token forgotten on this device.')}
+function saveToken(){msg('Checking token...');try{localStorage.setItem('admin_token',token())}catch(e){}load()}
+function forgetToken(){try{localStorage.removeItem('admin_token')}catch(e){}$('token').value='';msg('Token forgotten on this device.')}
 async function api(path,body){
   const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+token()},body:JSON.stringify(body||{})});
   const d=await r.json().catch(()=>({}));
@@ -176,6 +176,7 @@ async function api(path,body){
   return d;
 }
 async function gen(){
+  msg('Generating...');
   try{
     const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value});
     $('newkeys').innerHTML=d.keys.map(k=>'<div class="key">'+k+'<div class="row"><button class="small secondary" onclick="navigator.clipboard.writeText(\''+k+'\')">Copy</button></div></div>').join('');
@@ -193,6 +194,7 @@ async function act(path){
 function fmt(ts){return ts?new Date(ts*1000).toLocaleString():'—'}
 async function load(){
   if(!token())return msg('Enter your admin token first.');
+  msg('Loading keys...');
   try{
     const d=await api('/admin/list',{});
     msg('Loaded '+d.keys.length+' key(s).');
@@ -205,7 +207,7 @@ async function load(){
     }).join('')||'<div class="meta">No keys yet.</div>';
   }catch(e){msg('Error: '+e.message)}
 }
-$('token').value=localStorage.getItem('admin_token')||'';
+try{$('token').value=localStorage.getItem('admin_token')||''}catch(e){}
 if($('token').value)load();
 </script></body></html>`;
 
