@@ -6,10 +6,11 @@ device is rejected.
 
 ## Hardening (v2)
 
-- **Strong keys by default**: dashboard generates `LABEL-XXXX-XXXX-XXXX`
-  (~60 bits random). Label is only a display name. Legacy label=key mode is
-  an explicit dashboard toggle with a warning; weak labels (<10 chars or no
-  digit) are refused. Existing keys keep working.
+- **Keys are exactly the label typed** (unchanged): type a label in the
+  dashboard and that label is the key. Optional strong random keys
+  (`LABEL-XXXX-XXXX-XXXX`, ~60 bits) are available via a dashboard toggle
+  that is OFF by default (`"strong_key": true` in the API). Existing keys,
+  including strong keys created earlier, keep working.
 - **Peppered key hashes**: keys stored as HMAC(TOKEN_SECRET, key). Old
   plain-SHA-256 rows verify once and are upgraded in place.
 - **Rate limiting**: per-IP / per-device / per-key exponential lockout on
@@ -61,20 +62,21 @@ Dashboard: `https://kowsu-auth.<you>.workers.dev/admin`
 curl -X POST https://kowsu-auth.<you>.workers.dev/admin/keys \
   -H "Authorization: Bearer <ADMIN_TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"count": 5, "label": "batch-1"}'
+  -d '{"label": "RAVI"}'
 ```
 
-Returns strong keys like `BATCH1-XXXX-XXXX-XXXX`. Give one key per
-user/device. Optional expiry: add `"days": 30`. No `days` = lifetime key.
-Legacy label=key (not recommended): add `"legacy_label_key": true`.
+Returns `{"ok":true,"keys":["RAVI"]}` — the key is exactly the label.
+Give one key per user/device. Optional expiry: add `"days": 30`.
+No `days` = lifetime key. Optional strong random keys instead:
+add `"strong_key": true` (and `"count": 5` for a batch).
 
 ## Manage keys
 
 Revoke / unbind / audit:
 
 ```bash
-curl -X POST .../admin/revoke  -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" -d '{"key":"BATCH1-...."}'
-curl -X POST .../admin/unbind  -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" -d '{"key":"BATCH1-...."}'
+curl -X POST .../admin/revoke  -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" -d '{"key":"RAVI"}'
+curl -X POST .../admin/unbind  -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" -d '{"key":"RAVI"}'
 curl -X POST .../admin/audit   -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" -d '{}'
 ```
 

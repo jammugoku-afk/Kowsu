@@ -69,8 +69,7 @@ const ok = (name, cond) => { assert(cond, name); passed++; console.log("PASS", n
 // strong key format + entropy helpers
 ok("strong key format", /^RAVI-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(__test.makeStrongKey("Ravi")));
 ok("strong keys unique", new Set(Array.from({ length: 200 }, () => __test.makeStrongKey("X"))).size === 200);
-ok("weak legacy rejected", !__test.legacyKeyStrongEnough("RAVI") && !__test.legacyKeyStrongEnough("PASSWORD123"));
-ok("strong legacy accepted", __test.legacyKeyStrongEnough("RAVI2027KING9"));
+ok("normalize label key", __test.normalizeKey(" ravi ") === "RAVI");
 ok("grace default 48h", __test.graceHours({}) === 48);
 
 // token issue/verify/tamper/expiry
@@ -82,12 +81,12 @@ ok("grace default 48h", __test.graceHours({}) === 48);
   ok("tampered token rejected", (await __test.verifyToken(e, token.slice(0, -2) + "00")) === null);
 }
 
-// full flow: create strong key, activate, device mismatch generic, revoke generic
+// full flow: create optional strong key, activate, device mismatch generic, revoke generic
 {
   const e = env();
-  let r = await worker.fetch(req("/admin/keys", { label: "Ravi", count: 1 }, admin), e);
+  let r = await worker.fetch(req("/admin/keys", { label: "Ravi", count: 1, strong_key: true }, admin), e);
   let d = await r.json();
-  ok("admin creates strong key", d.ok && /^RAVI-/.test(d.keys[0]));
+  ok("admin creates optional strong key", d.ok && /^RAVI-/.test(d.keys[0]));
   const key = d.keys[0];
   r = await worker.fetch(req("/activate", { key, device_id: "device-aaaaaaaaaaaa", app: "kowsu" }), e);
   d = await r.json();
@@ -103,11 +102,20 @@ ok("grace default 48h", __test.graceHours({}) === 48);
   ok("revoked generic fail", (await r.json()).error === "activation_failed");
 }
 
-// legacy label key: weak refused, strong-enough works, hash upgraded on use
+// default label key: key is exactly the label, no weak-label refusal;
+// pre-existing plain-sha256 key hash upgraded on use
 {
   const e = env();
-  let r = await worker.fetch(req("/admin/keys", { label: "RAVI", legacy_label_key: true }, admin), e);
-  ok("weak legacy key refused", r.status === 400);
+  let r = await worker.fetch(req("/admin/keys", { label: "RAVI" }, admin), e);
+  let d = await r.json();
+  ok("default key is exactly the label", d.ok && d.keys[0] === "RAVI");
+  r = await worker.fetch(req("/admin/keys", { label: "RAVI" }, admin), e);
+  ok("duplicate label key refused", r.status === 409);
+  r = await worker.fetch(req("/admin/keys", { label: "" }, admin), e);
+  ok("empty label refused", r.status === 400);
+  r = await worker.fetch(req("/activate", { key: "RAVI", device_id: "device-aaaaaaaaaaaa", app: "kowsu" }), e);
+  ok("label key activates", (await r.json()).ok);
+  e.DB.keys.clear();
   // simulate pre-existing legacy key stored as plain sha256 (old server)
   const legacyHash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("OLDKEY2027XYZ")))]
     .map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -137,9 +145,11 @@ ok("grace default 48h", __test.graceHours({}) === 48);
   ok("admin lockout", r.status === 429);
   r = await worker.fetch(new Request("https://auth.test/admin"), e);
   const html = await r.text();
-  ok("dashboard CSP + sessionStorage + strong default",
+  ok("dashboard CSP + sessionStorage + label-key default, strong optional off",
     (r.headers.get("content-security-policy") || "").includes("frame-ancestors") &&
-    html.includes("sessionStorage") && html.includes("Generate strong key") && !html.includes("localStorage"));
+    html.includes("sessionStorage") && html.includes("Generate key") &&
+    html.includes('id="strong"') && !html.includes('id="strong" type="checkbox" checked') &&
+    !html.includes("localStorage"));
 }
 
 // challenge-response: sign, replay rejected, unsigned after binding rejected

@@ -1,7 +1,7 @@
 // Kowsu / BakaSU authentication server — Cloudflare Worker + D1.
 // One key binds to one device. Same device can reactivate after reinstall.
-// Hardened: peppered key hashes (legacy upgraded on use), strong generated
-// keys, rate limiting with exponential lockout, generic activation errors,
+// Hardened: peppered key hashes (legacy upgraded on use), rate limiting
+// with exponential lockout, generic activation errors,
 // short-lived signed tokens (48h offline grace by default), single-use
 // challenge nonces + optional Android Keystore device signature, audit log.
 // Secrets (wrangler secret put): ADMIN_TOKEN, TOKEN_SECRET
@@ -78,15 +78,6 @@ function makeStrongKey(label) {
   const slug = String(label || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12) || "KOWSU";
   const r = randomChars(12); // ~60 bits from a 32-symbol alphabet
   return `${slug}-${r.slice(0, 4)}-${r.slice(4, 8)}-${r.slice(8, 12)}`;
-}
-
-const WEAK_KEYS = new Set(["PASSWORD", "PASSWORD123", "KOWSU123", "BAKASU123", "1234567890", "QWERTY123", "ADMIN123", "LETMEIN123"]);
-function legacyKeyStrongEnough(key) {
-  if (key.length < 10) return false;
-  if (!/[A-Z]/.test(key) || !/[0-9]/.test(key)) return false;
-  if (new Set(key.replace(/-/g, "")).size < 6) return false;
-  if (WEAK_KEYS.has(key.replace(/-/g, ""))) return false;
-  return true;
 }
 
 function normalizeKey(key) {
@@ -347,23 +338,23 @@ async function adminCreateKeys(env, request, body) {
   const expiresAt = days > 0 ? nowSec() + days * 86400 : null;
   const label = String(body.label || "").slice(0, 64);
 
-  if (body.legacy_label_key) {
-    // Explicit opt-in: key is exactly the label. Weak labels are refused.
+  if (!body.strong_key) {
+    // Default (unchanged from before): the key is exactly the label typed
+    // (normalized the same way activation normalizes entered keys).
+    // legacy_label_key:true is still accepted for compatibility.
     const custom = normalizeKey(body.custom_key || label);
-    if (!legacyKeyStrongEnough(custom)) {
-      return json({ ok: false, error: "legacy_key_too_weak",
-        hint: "Use 10+ chars with letters and numbers, or use a strong generated key." }, 400);
-    }
+    if (!custom) return json({ ok: false, error: "label_required" }, 400);
     const { v2, legacy } = await keyHashes(env, custom);
     const existing = await env.DB.prepare("SELECT key_hash FROM license_keys WHERE key_hash IN (?, ?)")
       .bind(v2, legacy).first();
     if (existing) return json({ ok: false, error: "key_already_exists" }, 409);
     await env.DB.prepare("INSERT INTO license_keys (key_hash, label, created_at, expires_at) VALUES (?, ?, ?, ?)")
       .bind(v2, label, nowSec(), expiresAt).run();
-    await audit(env, "admin_create_legacy_key", clientIp(request), v2, label);
-    return json({ ok: true, keys: [custom], warning: "Label keys are guessable. Prefer strong generated keys." });
+    await audit(env, "admin_create_label_key", clientIp(request), v2, label);
+    return json({ ok: true, keys: [custom] });
   }
 
+  // Optional strong random keys (dashboard toggle, default OFF).
   const keys = [];
   for (let i = 0; i < count; i++) {
     const key = makeStrongKey(label);
@@ -372,7 +363,7 @@ async function adminCreateKeys(env, request, body) {
       .bind(v2, label, nowSec(), expiresAt).run();
     keys.push(key);
   }
-  await audit(env, "admin_create_keys", clientIp(request), null, "count=" + count + " label=" + label);
+  await audit(env, "admin_create_strong_keys", clientIp(request), null, "count=" + count + " label=" + label);
   return json({ ok: true, keys });
 }
 
@@ -433,7 +424,7 @@ button.secondary{background:#2a303c}button.danger{background:#b3261e}button.smal
 #msg{white-space:pre-wrap;font-size:14px;margin-top:10px}
 </style></head><body>
 <h1>Key Dashboard</h1>
-<div class="sub">Kowsu + BakaSU &middot; one key = one device &middot; strong keys by default</div>
+<div class="sub">Kowsu + BakaSU &middot; one key = one device &middot; key = label exactly</div>
 
 <div class="card">
   <label>Admin token</label>
@@ -448,24 +439,24 @@ button.secondary{background:#2a303c}button.danger{background:#b3261e}button.smal
 
 <div class="card">
   <b>Generate keys</b>
-  <label>Label (display name only, e.g. person name)</label><input id="label" placeholder="e.g. RAVI">
-  <label>Count</label><input id="count" type="number" value="1" min="1" max="100">
+  <label>Label (= the key, e.g. person name)</label><input id="label" placeholder="e.g. RAVI">
+  <label>Count (strong-key mode only)</label><input id="count" type="number" value="1" min="1" max="100">
   <label>Validity</label>
   <select id="days">
     <option value="0">Lifetime</option><option value="7">7 days</option>
     <option value="30">30 days</option><option value="90">90 days</option>
     <option value="365">1 year</option>
   </select>
-  <label><input id="legacy" type="checkbox" onchange="legacyWarn()"> Legacy mode: key = label exactly (not recommended)</label>
-  <div id="legacywarn" class="warnbox" style="display:none">Warning: a label key can be guessed by anyone who knows the name.
-  It must be 10+ characters with letters and numbers. Strong generated keys look like RAVI-XXXX-XXXX-XXXX and cannot be guessed.</div>
-  <div class="row"><button onclick="gen()">Generate strong key</button></div>
+  <label><input id="strong" type="checkbox" onchange="strongWarn()"> Strong random key instead (optional)</label>
+  <div id="strongwarn" class="warnbox" style="display:none">Strong mode generates a random key like RAVI-XXXX-XXXX-XXXX
+  instead of using the label as the key.</div>
+  <div class="row"><button onclick="gen()">Generate key</button></div>
   <div id="newkeys"></div>
 </div>
 
 <div class="card">
   <b>Manage a key</b>
-  <label>Key</label><input id="mkey" placeholder="RAVI-XXXX-XXXX-XXXX" style="text-transform:uppercase">
+  <label>Key</label><input id="mkey" placeholder="Key (label)" style="text-transform:uppercase">
   <div class="row">
     <button class="secondary" onclick="act('/admin/unbind')">Reset device</button>
     <button class="danger" onclick="act('/admin/revoke')">Revoke</button>
@@ -489,7 +480,7 @@ function armIdle(){clearTimeout(idleTimer);idleTimer=setTimeout(()=>{forgetToken
 function token(){return $('token').value.trim()}
 function saveToken(){msg('Checking token...');try{sessionStorage.setItem('admin_token',token())}catch(e){}armIdle();load()}
 function forgetToken(){try{sessionStorage.removeItem('admin_token')}catch(e){}$('token').value='';msg('Token forgotten on this device.')}
-function legacyWarn(){$('legacywarn').style.display=$('legacy').checked?'block':'none'}
+function strongWarn(){$('strongwarn').style.display=$('strong').checked?'block':'none'}
 async function api(path,body){
   const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+token()},body:JSON.stringify(body||{})});
   const d=await r.json().catch(()=>({}));
@@ -500,7 +491,7 @@ function copyKey(b){navigator.clipboard.writeText(b.dataset.key);msg('Copied.')}
 async function gen(){
   msg('Generating...');
   try{
-    const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value,legacy_label_key:$('legacy').checked});
+    const d=await api('/admin/keys',{count:+$('count').value||1,label:$('label').value.trim(),days:+$('days').value,strong_key:$('strong').checked});
     $('newkeys').innerHTML=d.keys.map(k=>'<div class="key">'+esc(k)+'<div class="row"><button class="small secondary" data-key="'+esc(k)+'" onclick="copyKey(this)">Copy</button></div></div>').join('');
     msg('Generated '+d.keys.length+' key(s). Copy and save them now — they cannot be shown again.'+(d.warning?' '+d.warning:''));
     load();
@@ -585,4 +576,4 @@ export default {
 };
 
 // Exported for unit tests only (not routed).
-export const __test = { makeStrongKey, legacyKeyStrongEnough, normalizeKey, issueToken, verifyToken, timingSafeEqual, graceHours };
+export const __test = { makeStrongKey, normalizeKey, issueToken, verifyToken, timingSafeEqual, graceHours };
