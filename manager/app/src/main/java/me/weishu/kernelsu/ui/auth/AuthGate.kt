@@ -1,8 +1,13 @@
 package me.weishu.kernelsu.ui.auth
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaDrm
+import android.os.Build
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -27,8 +32,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import java.io.File
+import java.io.IOException
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,9 +57,34 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 private const val PREFS = "kowsu_auth"
+private const val APP_ID = "kowsu"
+
+// Legacy plaintext keys (pre-hardening). Migrated to the encrypted keys
+// below on first launch, then removed.
 private const val KEY_LICENSE = "license_key"
 private const val KEY_TOKEN = "token"
+private const val KEY_LICENSE_ENC = "license_key_enc"
+private const val KEY_TOKEN_ENC = "token_enc"
 private const val KEY_EXPIRES = "expires_at"
+
+private const val DEVICE_KEY_ALIAS = "kowsu_auth_device_key"
+private const val STORAGE_KEY_ALIAS = "kowsu_auth_storage"
+private const val GCM_IV_BYTES = 12
+private const val GCM_TAG_BITS = 128
+
+// Generic messages only: never reveal which check failed.
+private const val GENERIC_ERROR = "Activation failed. Check key and device, then try again."
+private const val NO_CONNECTION_ERROR = "No connection. Internet is required to activate."
+
+private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(15, TimeUnit.SECONDS)
+    .writeTimeout(15, TimeUnit.SECONDS)
+    .build()
+
+// BEGIN base-url (differs per app)
+private fun baseUrl(): String = BuildConfig.KOWSU_AUTH_URL.trimEnd('/')
+// END base-url
 
 private fun sha256Hex(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
@@ -64,53 +106,370 @@ private fun deviceId(context: Context): String {
     return sha256Hex("kowsu-device:${widevine ?: androidId ?: "unknown"}")
 }
 
+// ---------------------------------------------------------------------------
+// Device signing key (Android Keystore EC P-256)
+// ---------------------------------------------------------------------------
+
+private fun loadKeyStore(): KeyStore =
+    KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+/**
+ * Per-install EC P-256 keypair in the Android Keystore. The private key
+ * never leaves the Keystore; the server binds the public key to the
+ * license on first activation and verifies a fresh signature after that.
+ */
+private fun deviceKeyPair(): KeyPair {
+    val keyStore = loadKeyStore()
+    val existing = keyStore.getEntry(DEVICE_KEY_ALIAS, null) as? KeyStore.PrivateKeyEntry
+    if (existing != null) {
+        return KeyPair(existing.certificate.publicKey, existing.privateKey)
+    }
+    val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+    generator.initialize(
+        KeyGenParameterSpec.Builder(DEVICE_KEY_ALIAS, KeyProperties.PURPOSE_SIGN)
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .build()
+    )
+    return generator.generateKeyPair()
+}
+
+/** Converts a DER ECDSA signature (SEQUENCE of two INTEGERs) to raw r||s. */
+private fun derToRawSignature(der: ByteArray): ByteArray {
+    var offset = 0
+    fun readLength(): Int {
+        val first = der[offset++].toInt() and 0xFF
+        if (first and 0x80 == 0) return first
+        var length = 0
+        repeat(first and 0x7F) {
+            length = (length shl 8) or (der[offset++].toInt() and 0xFF)
+        }
+        return length
+    }
+    fun readInteger(): ByteArray {
+        require(der[offset++].toInt() and 0xFF == 0x02) { "bad DER integer" }
+        val length = readLength()
+        val bytes = der.copyOfRange(offset, offset + length)
+        offset += length
+        return bytes
+    }
+    require(der.isNotEmpty() && der[offset++].toInt() and 0xFF == 0x30) { "bad DER sequence" }
+    readLength() // sequence length, not needed beyond skipping it
+    val r = readInteger()
+    val s = readInteger()
+    val raw = ByteArray(64)
+    copyComponent(r, raw, 0)
+    copyComponent(s, raw, 32)
+    return raw
+}
+
+private fun copyComponent(component: ByteArray, raw: ByteArray, destOffset: Int) {
+    var start = 0
+    while (start < component.size - 1 && component[start] == 0.toByte()) start++
+    val length = component.size - start
+    require(length <= 32) { "ECDSA component too large" }
+    System.arraycopy(component, start, raw, destOffset + 32 - length, length)
+}
+
+private data class DeviceSignature(val publicKeyBase64: String, val signatureBase64: String)
+
+/** Signs [message] with the device key; returns SPKI public key + raw r||s signature, both base64. */
+private fun signMessage(message: String): DeviceSignature {
+    val keyPair = deviceKeyPair()
+    val signer = Signature.getInstance("SHA256withECDSA")
+    signer.initSign(keyPair.private)
+    signer.update(message.toByteArray(Charsets.UTF_8))
+    val derSignature = signer.sign()
+    val spki = keyPair.public.encoded ?: throw IllegalStateException("no SPKI encoding")
+    return DeviceSignature(
+        publicKeyBase64 = Base64.encodeToString(spki, Base64.NO_WRAP),
+        signatureBase64 = Base64.encodeToString(derToRawSignature(derSignature), Base64.NO_WRAP),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted storage (AES-256-GCM, key in Android Keystore)
+// ---------------------------------------------------------------------------
+
+private fun storageKey(): SecretKey {
+    val keyStore = loadKeyStore()
+    val existing = keyStore.getEntry(STORAGE_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+    if (existing != null) return existing.secretKey
+    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+    generator.init(
+        KeyGenParameterSpec.Builder(
+            STORAGE_KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+    )
+    return generator.generateKey()
+}
+
+/** Returns base64(iv + ciphertext), or null if encryption is unavailable. */
+private fun encryptValue(plain: String): String? = runCatching {
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, storageKey())
+    val iv = cipher.iv
+    val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+    Base64.encodeToString(iv + ciphertext, Base64.NO_WRAP)
+}.getOrNull()
+
+private fun decryptValue(encoded: String): String? = runCatching {
+    val raw = Base64.decode(encoded, Base64.NO_WRAP)
+    require(raw.size > GCM_IV_BYTES) { "stored value too short" }
+    val iv = raw.copyOfRange(0, GCM_IV_BYTES)
+    val ciphertext = raw.copyOfRange(GCM_IV_BYTES, raw.size)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.DECRYPT_MODE, storageKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+    String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+}.getOrNull()
+
+private suspend fun saveAuth(context: Context, key: String, result: AuthResult.Ok) {
+    withContext(Dispatchers.IO) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        // Never write plaintext. If encryption is unavailable the session
+        // still unlocks; the user is simply asked for the key next launch.
+        encryptValue(key.trim().uppercase())?.let { editor.putString(KEY_LICENSE_ENC, it) }
+        encryptValue(result.token)?.let { editor.putString(KEY_TOKEN_ENC, it) }
+        editor.remove(KEY_LICENSE)
+        editor.remove(KEY_TOKEN)
+        editor.putLong(KEY_EXPIRES, result.expiresAt)
+        editor.apply()
+    }
+}
+
+/**
+ * Returns the stored license key, migrating any legacy plaintext
+ * license/token to encrypted storage (and removing the plaintext) first.
+ * Plaintext is only removed once its encrypted copy is stored, so a
+ * broken Keystore cannot destroy the only copy of the credential.
+ */
+private suspend fun loadSavedLicense(context: Context): String? = withContext(Dispatchers.IO) {
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    prefs.getString(KEY_LICENSE_ENC, null)?.let { encoded ->
+        decryptValue(encoded)?.let { return@withContext it }
+        // Undecryptable (e.g. Keystore key lost): fall through to any
+        // legacy plaintext, otherwise the user re-enters the key.
+    }
+    val legacyLicense = prefs.getString(KEY_LICENSE, null)
+    val legacyToken = prefs.getString(KEY_TOKEN, null)
+    if (legacyLicense != null || legacyToken != null) {
+        val editor = prefs.edit()
+        if (legacyLicense != null) {
+            encryptValue(legacyLicense)?.let { encrypted ->
+                editor.putString(KEY_LICENSE_ENC, encrypted)
+                editor.remove(KEY_LICENSE)
+            }
+        }
+        if (legacyToken != null) {
+            encryptValue(legacyToken)?.let { encrypted ->
+                editor.putString(KEY_TOKEN_ENC, encrypted)
+                editor.remove(KEY_TOKEN)
+            }
+        }
+        editor.apply()
+    }
+    legacyLicense
+}
+
+// ---------------------------------------------------------------------------
+// Signing certificate + best-effort risk signals
+// ---------------------------------------------------------------------------
+
+/** Hex SHA-256 of the first signing certificate, or "" if unavailable. */
+@Suppress("DEPRECATION")
+private fun signingCertSha256(context: Context): String = runCatching {
+    val packageManager = context.packageManager
+    val certBytes: ByteArray? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageManager
+                .getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+        } else {
+            packageManager
+                .getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                .signatures?.firstOrNull()?.toByteArray()
+        }
+    certBytes?.let { bytes ->
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+    } ?: ""
+}.getOrDefault("")
+
+private val ROOT_PATHS = listOf(
+    "/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su",
+    "/system/app/SuperSU.apk", "/data/local/xbin/su", "/data/local/bin/su",
+    "/system/sd/xbin/su", "/system/bin/failsafe/su", "/data/local/su",
+)
+
+private val HOOK_CLASSES = listOf(
+    "de.robv.android.xposed.XposedBridge",
+    "de.robv.android.xposed.XposedHelpers",
+    "org.lsposed.lspd.core.Main",
+    "io.github.libxposed.api.XposedInterface",
+)
+
+/** Best-effort signals for the server to weigh; never blocks locally. */
+private fun riskSignals(): JSONObject {
+    val root = runCatching {
+        ROOT_PATHS.any { File(it).exists() } ||
+            (Build.TAGS ?: "").contains("test-keys")
+    }.getOrDefault(false)
+    val hook = runCatching {
+        HOOK_CLASSES.any { className ->
+            runCatching { Class.forName(className); true }.getOrDefault(false)
+        } || runCatching {
+            File("/proc/self/maps").readText().contains("frida", ignoreCase = true)
+        }.getOrDefault(false)
+    }.getOrDefault(false)
+    val emulator = runCatching {
+        val fingerprint = (Build.FINGERPRINT ?: "").lowercase()
+        val model = (Build.MODEL ?: "").lowercase()
+        val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
+        val brand = (Build.BRAND ?: "").lowercase()
+        val device = (Build.DEVICE ?: "").lowercase()
+        val product = (Build.PRODUCT ?: "").lowercase()
+        val hardware = (Build.HARDWARE ?: "").lowercase()
+        fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator") ||
+            fingerprint.contains("sdk_gphone") ||
+            model.contains("google_sdk") ||
+            model.contains("emulator") ||
+            model.contains("android sdk built for") ||
+            manufacturer.contains("genymotion") ||
+            (brand.startsWith("generic") && device.startsWith("generic")) ||
+            product.contains("sdk") ||
+            hardware.contains("goldfish") ||
+            hardware.contains("ranchu")
+    }.getOrDefault(false)
+    return JSONObject()
+        .put("root", root)
+        .put("hook", hook)
+        .put("emulator", emulator)
+}
+
+// ---------------------------------------------------------------------------
+// Server protocol
+// ---------------------------------------------------------------------------
+
 private sealed interface AuthResult {
     data class Ok(val token: String, val expiresAt: Long) : AuthResult
-    data class Fail(val message: String) : AuthResult
+    data class Fail(val message: String, val networkFailure: Boolean = false) : AuthResult
+}
+
+private sealed interface HttpResult {
+    data class Json(val json: JSONObject) : HttpResult
+    object NetworkError : HttpResult
+    object BadResponse : HttpResult
+}
+
+private fun postJson(url: String, body: JSONObject): HttpResult {
+    return try {
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            try {
+                HttpResult.Json(JSONObject(text))
+            } catch (e: Exception) {
+                HttpResult.BadResponse
+            }
+        }
+    } catch (e: IOException) {
+        HttpResult.NetworkError
+    } catch (e: Exception) {
+        HttpResult.BadResponse
+    }
 }
 
 private suspend fun callAuth(context: Context, key: String): AuthResult = withContext(Dispatchers.IO) {
-    val base = BuildConfig.KOWSU_AUTH_URL.trimEnd('/')
-    if (base.isEmpty()) return@withContext AuthResult.Fail("Authentication server is not configured in this build.")
-    val body = JSONObject()
-        .put("key", key.trim().uppercase())
-        .put("device_id", deviceId(context))
-        .toString()
-        .toRequestBody("application/json".toMediaType())
-    val request = Request.Builder().url("$base/activate").post(body).build()
-    runCatching {
-        OkHttpClient().newCall(request).execute().use { response ->
-            val json = JSONObject(response.body?.string().orEmpty())
-            if (json.optBoolean("ok")) {
-                AuthResult.Ok(json.getString("token"), json.optLong("expires_at"))
-            } else {
-                AuthResult.Fail(
-                    when (json.optString("error")) {
-                        "invalid_key" -> "Invalid key. Check and try again."
-                        "device_mismatch" -> "This key is already activated on another device."
-                        "key_revoked" -> "This key has been revoked."
-                        "key_expired" -> "This key has expired."
-                        else -> "Activation failed. Try again."
+    val base = baseUrl()
+    if (base.isEmpty()) {
+        return@withContext AuthResult.Fail("Authentication server is not configured in this build.")
+    }
+    val normalizedKey = key.trim().uppercase()
+    val devId = deviceId(context)
+    val certHash = signingCertSha256(context)
+    val risk = riskSignals()
+
+    fun activateBody(): JSONObject = JSONObject()
+        .put("key", normalizedKey)
+        .put("device_id", devId)
+        .put("app", APP_ID)
+        .put("signing_cert_sha256", certHash)
+        .put("risk", risk)
+
+    // Challenge-response: sign the server nonce with the device key.
+    // If the challenge endpoint is missing/failing (older server during
+    // rollout), fall back to a direct unsigned activation; the server
+    // decides whether that is still acceptable.
+    val challenge = postJson(
+        "$base/challenge",
+        JSONObject().put("device_id", devId).put("app", APP_ID)
+    )
+    val nonce = (challenge as? HttpResult.Json)?.json
+        ?.takeIf { it.optBoolean("ok") }
+        ?.optString("nonce")
+        ?.takeIf { it.isNotBlank() }
+
+    val body = if (nonce != null) {
+        val ts = System.currentTimeMillis() / 1000
+        val signed = runCatching { signMessage("$nonce|$devId|$APP_ID|$ts") }.getOrNull()
+            ?: return@withContext AuthResult.Fail(GENERIC_ERROR)
+        activateBody()
+            .put("nonce", nonce)
+            .put("ts", ts)
+            .put("device_pubkey", signed.publicKeyBase64)
+            .put("signature", signed.signatureBase64)
+    } else {
+        activateBody()
+    }
+
+    when (val result = postJson("$base/activate", body)) {
+        is HttpResult.NetworkError ->
+            AuthResult.Fail(NO_CONNECTION_ERROR, networkFailure = true)
+        is HttpResult.BadResponse ->
+            AuthResult.Fail(GENERIC_ERROR)
+        is HttpResult.Json -> {
+            val json = result.json
+            when {
+                json.optBoolean("ok") -> {
+                    val token = json.optString("token")
+                    if (token.isBlank()) {
+                        AuthResult.Fail(GENERIC_ERROR)
+                    } else {
+                        AuthResult.Ok(token, json.optLong("expires_at"))
                     }
-                )
+                }
+                json.optString("error") == "rate_limited" -> {
+                    val retryAfter = json.optLong("retry_after")
+                    AuthResult.Fail(
+                        if (retryAfter > 0) {
+                            "Too many attempts. Please wait $retryAfter seconds and try again."
+                        } else {
+                            "Too many attempts. Please wait a bit and try again."
+                        }
+                    )
+                }
+                // activation_failed and anything else: one generic message.
+                else -> AuthResult.Fail(GENERIC_ERROR)
             }
         }
-    }.getOrElse { AuthResult.Fail("No connection. Internet is required to activate.") }
-}
-
-private fun saveAuth(context: Context, key: String, result: AuthResult.Ok) {
-    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-        .putString(KEY_LICENSE, key.trim().uppercase())
-        .putString(KEY_TOKEN, result.token)
-        .putLong(KEY_EXPIRES, result.expiresAt)
-        .apply()
+    }
 }
 
 /**
  * Shows [content] only after this device is activated with a valid key.
  * Existing app UI/features are untouched — this only gates entry.
- * A stored token gives 7 days of offline use; when online the key is
- * re-verified against the server on launch.
+ * When online the key is re-verified against the server on launch; on a
+ * network failure a stored token keeps working until its server-issued
+ * expiry (48 hours).
  */
 @Composable
 fun AuthGate(content: @Composable () -> Unit) {
@@ -124,7 +483,7 @@ fun AuthGate(content: @Composable () -> Unit) {
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        val savedKey = prefs.getString(KEY_LICENSE, null)
+        val savedKey = loadSavedLicense(context)
         val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
         if (savedKey != null) {
             when (val result = callAuth(context, savedKey)) {
@@ -133,9 +492,9 @@ fun AuthGate(content: @Composable () -> Unit) {
                     unlocked = true
                 }
                 is AuthResult.Fail -> {
-                    // Offline grace: keep working until the stored token expires.
-                    val offline = result.message.startsWith("No connection")
-                    if (offline && expiresAt > System.currentTimeMillis() / 1000) {
+                    // Offline grace: only on a network failure, and only
+                    // until the stored token expires.
+                    if (result.networkFailure && expiresAt > System.currentTimeMillis() / 1000) {
                         unlocked = true
                     } else {
                         error = result.message
